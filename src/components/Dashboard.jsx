@@ -16,7 +16,7 @@ const Dashboard = ({
 
     useEffect(() => {
         loadAllData();
-    }, []);
+    }, [syncVersion]);
 
     useEffect(() => {
         if (propPeriodicalTasks) {

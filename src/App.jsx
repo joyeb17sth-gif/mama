@@ -12,7 +12,7 @@ import {
   getSydneySalesAsync, getSydneySalesConfigAsync,
   getBranchPerformanceAsync, getBranchPerformanceConfigAsync,
   hasBranchPerformanceValues, hasSydneySalesValues,
-  clearSyncTimestamps, setOnSaveError
+  clearSyncTimestamps, clearUserSessionCache, setOnSaveError
 } from './utils/storage';
 import { encryptData } from './utils/encryptionUtils';
 import localforage from 'localforage';
@@ -685,8 +685,16 @@ function App() {
       console.error('Sign out error:', e);
     }
     try {
-      await clearSyncTimestamps();
+      await clearUserSessionCache();
     } catch (e) {}
+    setSites([]);
+    setPeriodicalTasks([]);
+    setLeads([]);
+    setLeadReports([]);
+    setLeadCounselors([]);
+    setUserProfileData({ name: 'Loading...', role: 'user' });
+    setIsAdmin(false);
+    setSimulatedRole(null);
     setAuthenticatedState(false);
     setActiveTab('dashboard');
   };

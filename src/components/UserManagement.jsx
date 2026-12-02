@@ -116,7 +116,7 @@ const UserManagement = () => {
     // Robust polling mechanism for role assignment
     const assignRoleWithRetry = async (email, role, retries = 10, delayMs = 500) => {
         for (let i = 0; i < retries; i++) {
-            const { data: profile } = await supabase.from('profiles').select('id').eq('email', email).single();
+            const { data: profile } = await supabase.from('profiles').select('id').eq('email', email).maybeSingle();
             if (profile) {
                 await supabase.from('profiles').update({ role: role }).eq('id', profile.id);
                 return true;

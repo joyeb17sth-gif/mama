@@ -366,6 +366,50 @@ export const saveProfitLoss = async (data) => {
   await localforage.setItem('profitLoss', encryptData(migrated));
   await saveToCloud('profit_loss', 'main_list', migrated);
 };
+
+// Concurrency-safe save for a single company inside Profit & Loss:
+// fetches latest cloud blob first and merges only `companyId` so concurrent edits to other companies are never overwritten.
+export const saveProfitLossCompany = async (companyId, updatedPeriods) => {
+  const localCurrent = migrateProfitLossData(memoryCache.profitLoss);
+  const optimistic = {
+    ...localCurrent,
+    companies: {
+      ...localCurrent.companies,
+      [companyId]: updatedPeriods,
+    },
+  };
+  memoryCache.profitLoss = optimistic;
+  await localforage.setItem('profitLoss', encryptData(optimistic));
+
+  let base = optimistic;
+  try {
+    const { data: cloudRow, error } = await supabase
+      .from('profit_loss')
+      .select('data, updated_at, updated_by')
+      .eq('id', 'main_list')
+      .maybeSingle();
+
+    if (!error && cloudRow?.data) {
+      const decrypted = decryptData(cloudRow.data);
+      if (decrypted) {
+        base = migrateProfitLossData(decrypted);
+      }
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.error('Error fetching latest profit_loss before merge:', e);
+  }
+
+  const merged = {
+    ...base,
+    companies: {
+      ...base.companies,
+      [companyId]: updatedPeriods,
+    },
+  };
+  await saveProfitLoss(merged);
+  return merged;
+};
+
 export const getProfitLossAsync = () => getSingleFromCloud('profit_loss', 'main_list');
 export const getProfitLoss = () => {
   const raw = memoryCache.profitLoss;
@@ -549,6 +593,28 @@ export const clearSyncTimestamps = async () => {
   await localforage.removeItem('sync_metadata');
 };
 
+// Clear active session caches on logout (preserves *_backup_last_good recovery snapshots)
+export const clearUserSessionCache = async () => {
+  const nullKeys = new Set(['profitLoss', 'profiles', 'branchPerformanceConfig', 'sydneySalesConfig']);
+  Object.keys(memoryCache).forEach((key) => {
+    memoryCache[key] = nullKeys.has(key) ? null : [];
+  });
+  Object.keys(syncMetadata).forEach((key) => delete syncMetadata[key]);
+  Object.keys(lastEditedMetadata).forEach((key) => delete lastEditedMetadata[key]);
+
+  await Promise.all([
+    ...Object.keys(memoryCache).map((key) => localforage.removeItem(key)),
+    localforage.removeItem('sync_metadata'),
+    localforage.removeItem('last_edited_metadata')
+  ]).catch(() => {});
+
+  lastEditedListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch (e) {}
+  });
+};
+
 // --- VALUE VALIDATION HELPERS (DATA LOSS PREVENTION) ---
 export const hasBranchPerformanceValues = (rows) => {
   if (!rows || !Array.isArray(rows) || rows.length === 0) return false;
@@ -698,7 +764,7 @@ export const getBranchPerformanceAsync = async (forceFetch = false) => {
       .from('leads')
       .select('data')
       .eq('id', 'branchPerformance_last_good')
-      .single();
+      .maybeSingle();
     if (!goodError && goodData?.data) {
       const decrypted = decryptData(goodData.data);
       if (Array.isArray(decrypted) && hasBranchPerformanceValues(decrypted)) {
@@ -746,9 +812,9 @@ export const restoreBranchPerformanceFromBackup = async () => {
 
   try {
     const [liveRes, backupRes, configRes, localItem] = await Promise.all([
-      supabase.from('leads').select('data').eq('id', 'branchPerformance_v1').single(),
-      supabase.from('leads').select('data').eq('id', 'branchPerformance_last_good').single(),
-      supabase.from('leads').select('data').eq('id', 'branchPerformanceConfig_v1').single(),
+      supabase.from('leads').select('data').eq('id', 'branchPerformance_v1').maybeSingle(),
+      supabase.from('leads').select('data').eq('id', 'branchPerformance_last_good').maybeSingle(),
+      supabase.from('leads').select('data').eq('id', 'branchPerformanceConfig_v1').maybeSingle(),
       localforage.getItem('branchPerformance_backup_last_good')
     ]);
 
@@ -965,7 +1031,7 @@ export const getSydneySalesAsync = async (forceFetch = false) => {
       .from('leads')
       .select('data')
       .eq('id', 'sydneySalesSummary_last_good')
-      .single();
+      .maybeSingle();
     if (!goodError && goodData?.data) {
       const decrypted = decryptData(goodData.data);
       if (Array.isArray(decrypted) && hasSydneySalesValues(decrypted)) {
@@ -1013,9 +1079,9 @@ export const restoreSydneySalesFromBackup = async () => {
 
   try {
     const [liveRes, backupRes, configRes, localItem] = await Promise.all([
-      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_v1').single(),
-      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_last_good').single(),
-      supabase.from('leads').select('data').eq('id', 'sydneySalesConfig_v1').single(),
+      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_v1').maybeSingle(),
+      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_last_good').maybeSingle(),
+      supabase.from('leads').select('data').eq('id', 'sydneySalesConfig_v1').maybeSingle(),
       localforage.getItem('sydneySalesSummary_backup_last_good')
     ]);
 

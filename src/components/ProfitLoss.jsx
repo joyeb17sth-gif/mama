@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { saveProfitLoss, getProfitLoss } from '../utils/storage';
+import { saveProfitLoss, saveProfitLossCompany, getProfitLoss } from '../utils/storage';
 import ProfitLossSearchEducation from './ProfitLossSearchEducation';
 import ProfitLossMedisafe from './ProfitLossMedisafe';
 import ProfitLossAstra from './ProfitLossAstra';
@@ -347,6 +347,19 @@ const ProfitLoss = ({ syncVersion }) => {
   });
   const [isEditMode, setIsEditMode] = useState(false);
   const saveTimerRef = useRef(null);
+  const pendingSeetalSaveRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current && pendingSeetalSaveRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        const flushed = pendingSeetalSaveRef.current;
+        pendingSeetalSaveRef.current = null;
+        saveProfitLossCompany('seetal_management', flushed);
+      }
+    };
+  }, []);
 
   // ─── Multi-Company State ──────────────────────────────────────────────
   const [plData, setPlData] = useState(null); // Full { version, profiles, companies } wrapper
@@ -388,17 +401,16 @@ const ProfitLoss = ({ syncVersion }) => {
     }
   }, [plData, selectedCompany, isEditMode]);
 
-  // Handler for sub-companies (Search Education / Medisafe) to save their data
+  // Handler for sub-companies (Search Education / Medisafe / Astra) to save their data
   const handleSubCompanySave = useCallback((companyId, updatedPeriods) => {
     setPlData(prev => {
       if (!prev) return prev;
-      const updated = {
+      return {
         ...prev,
         companies: { ...prev.companies, [companyId]: updatedPeriods },
       };
-      saveProfitLoss(updated);
-      return updated;
     });
+    saveProfitLossCompany(companyId, updatedPeriods);
   }, []);
 
   // Current period
@@ -445,16 +457,16 @@ const ProfitLoss = ({ syncVersion }) => {
 
   // Debounced save — wraps Seetal periods into the multi-company structure
   const saveData = useCallback((updatedPeriods) => {
+    pendingSeetalSaveRef.current = updatedPeriods;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      setPlData(prev => {
-        const updated = {
-          ...(prev || { version: 2, profiles: [], companies: {} }),
-          companies: { ...(prev?.companies || {}), seetal_management: updatedPeriods },
-        };
-        saveProfitLoss(updated);
-        return updated;
-      });
+      saveTimerRef.current = null;
+      pendingSeetalSaveRef.current = null;
+      setPlData(prev => ({
+        ...(prev || { version: 2, profiles: [], companies: {} }),
+        companies: { ...(prev?.companies || {}), seetal_management: updatedPeriods },
+      }));
+      saveProfitLossCompany('seetal_management', updatedPeriods);
     }, 500);
   }, []);
 
