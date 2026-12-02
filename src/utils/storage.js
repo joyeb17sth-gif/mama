@@ -25,6 +25,63 @@ export const memoryCache = {
 };
 
 export const syncMetadata = {};
+export const lastEditedMetadata = {};
+const lastEditedListeners = new Set();
+
+export const subscribeLastEdited = (listener) => {
+  lastEditedListeners.add(listener);
+  return () => lastEditedListeners.delete(listener);
+};
+
+const recordLastEdited = (cacheKey, updatedAt, updatedBy = null) => {
+  if (!cacheKey || !updatedAt) return;
+  const prev = lastEditedMetadata[cacheKey];
+  const resolvedBy = updatedBy || prev?.updatedBy || null;
+  if (prev?.updatedAt === updatedAt && prev?.updatedBy === resolvedBy) {
+    return;
+  }
+  lastEditedMetadata[cacheKey] = { updatedAt, updatedBy: resolvedBy };
+  localforage.setItem('last_edited_metadata', lastEditedMetadata).catch(() => {});
+  lastEditedListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch (e) {}
+  });
+};
+
+export const getLastEditedForKeys = (keys = null) => {
+  const allKeys = Object.keys(lastEditedMetadata);
+  let targetKeys;
+  if (Array.isArray(keys) && keys.length > 0) {
+    const matched = new Set();
+    keys.forEach((key) => {
+      if (typeof key === 'string' && key.endsWith('*')) {
+        const prefix = key.slice(0, -1);
+        allKeys.forEach((k) => {
+          if (k.startsWith(prefix)) matched.add(k);
+        });
+      } else {
+        matched.add(key);
+      }
+    });
+    targetKeys = Array.from(matched);
+  } else {
+    targetKeys = allKeys;
+  }
+
+  let best = null;
+  let bestTime = -1;
+  targetKeys.forEach((key) => {
+    const entry = lastEditedMetadata[key];
+    if (!entry?.updatedAt) return;
+    const t = new Date(entry.updatedAt).getTime();
+    if (!Number.isNaN(t) && t > bestTime) {
+      bestTime = t;
+      best = { key, updatedAt: entry.updatedAt, updatedBy: entry.updatedBy || null };
+    }
+  });
+  return best;
+};
 
 // Error callback for save failures — App.jsx hooks into this to show toast
 let _onSaveError = null;
@@ -33,9 +90,15 @@ export const setOnSaveError = (callback) => { _onSaveError = callback; };
 // Initialize the storage on app start
 export const initStorage = async () => {
   try {
-    const storedMetadata = await localforage.getItem('sync_metadata');
+    const [storedMetadata, storedLastEdited] = await Promise.all([
+      localforage.getItem('sync_metadata'),
+      localforage.getItem('last_edited_metadata')
+    ]);
     if (storedMetadata) {
       Object.assign(syncMetadata, storedMetadata);
+    }
+    if (storedLastEdited) {
+      Object.assign(lastEditedMetadata, storedLastEdited);
     }
   } catch (e) {
     if (import.meta.env.DEV) console.error("Error loading sync metadata:", e);
@@ -79,7 +142,16 @@ export const initStorage = async () => {
 const saveToCloud = async (table, id, data, consultantId = null) => {
   const encrypted = encryptData(data);
   const now = new Date().toISOString();
+  let editorEmail = null;
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    editorEmail = session?.user?.email || null;
+  } catch (e) {}
+
   const payload = { id, data: encrypted, updated_at: now };
+  if (editorEmail) {
+    payload.updated_by = editorEmail;
+  }
   if (consultantId) {
     payload.consultant_id = consultantId;
   }
@@ -87,7 +159,7 @@ const saveToCloud = async (table, id, data, consultantId = null) => {
   const { data: responseData, error } = await supabase
     .from(table)
     .upsert(payload)
-    .select('updated_at')
+    .select('updated_at, updated_by')
     .single();
 
   if (error) {
@@ -100,6 +172,7 @@ const saveToCloud = async (table, id, data, consultantId = null) => {
     const cacheKey = `${table}_${id}`;
     syncMetadata[cacheKey] = responseData.updated_at;
     await localforage.setItem('sync_metadata', syncMetadata);
+    recordLastEdited(cacheKey, responseData.updated_at, responseData.updated_by || editorEmail);
   }
   return true;
 };
@@ -121,34 +194,43 @@ const getFromCloud = async (table) => {
 // Helper for single record tables (like credentials or global settings)
 const getSingleFromCloud = async (table, id) => {
   try {
-    // 1. Fetch only the updated_at timestamp to see if cloud has newer data
+    const cacheKey = `${table}_${id}`;
+
+    // 1. Fetch only the updated_at / updated_by metadata to see if cloud has newer data
     const { data: cloudRow, error: timeError } = await supabase
       .from(table)
-      .select('updated_at')
+      .select('updated_at, updated_by')
       .eq('id', id)
-      .single();
+      .maybeSingle();
 
-    if (timeError || !cloudRow) {
-      // Row doesn't exist yet, or other read issue: fall back to normal fetch
+    if (!timeError && !cloudRow) {
+      return null;
+    }
+
+    if (timeError) {
+      // Fall back to normal fetch if metadata read errored
       const { data, error } = await supabase
         .from(table)
-        .select('data, updated_at')
+        .select('data, updated_at, updated_by')
         .eq('id', id)
-        .single();
+        .maybeSingle();
 
-      if (error) return null;
+      if (error || !data) return null;
 
       const decrypted = decryptData(data.data);
       if (data.updated_at) {
-        const cacheKey = `${table}_${id}`;
         syncMetadata[cacheKey] = data.updated_at;
         await localforage.setItem('sync_metadata', syncMetadata);
+        recordLastEdited(cacheKey, data.updated_at, data.updated_by);
       }
       return decrypted;
     }
 
     const cloudTimestamp = cloudRow.updated_at;
-    const cacheKey = `${table}_${id}`;
+    if (cloudTimestamp) {
+      recordLastEdited(cacheKey, cloudTimestamp, cloudRow.updated_by);
+    }
+
     const localTimestamp = syncMetadata[cacheKey];
 
     // If local version matches cloud timestamp exactly, skip download and return undefined to signal "no change"
@@ -160,18 +242,19 @@ const getSingleFromCloud = async (table, id) => {
       }
     }
 
-    // 2. Otherwise (no timestamp or older), fetch the actual data blob
+    // 2. Otherwise (no timestamp or different), fetch the actual data blob
     const { data, error } = await supabase
       .from(table)
-      .select('data, updated_at')
+      .select('data, updated_at, updated_by')
       .eq('id', id)
-      .single();
+      .maybeSingle();
 
-    if (error) return null;
+    if (error || !data) return null;
 
     if (data.updated_at) {
       syncMetadata[cacheKey] = data.updated_at;
       await localforage.setItem('sync_metadata', syncMetadata);
+      recordLastEdited(cacheKey, data.updated_at, data.updated_by);
     }
     return decryptData(data.data);
   } catch (err) {
@@ -349,12 +432,21 @@ export const getLeadsAsync = async () => {
       // those other arrays get flattened into the lead list and corrupt admin analytics (§4.1).
       const { data, error } = await supabase
         .from('leads')
-        .select('data, consultant_id')
+        .select('data, consultant_id, updated_at, updated_by')
         .like('id', 'user_%');
       if (error) return null;
       
       let allLeads = [];
+      let newestRow = null;
+      let newestTime = -1;
       data.forEach(row => {
+        if (row.updated_at) {
+          const t = new Date(row.updated_at).getTime();
+          if (!Number.isNaN(t) && t > newestTime) {
+            newestTime = t;
+            newestRow = row;
+          }
+        }
         const decrypted = decryptData(row.data);
         if (Array.isArray(decrypted)) {
           // Ensure consultantId is stamped on the objects if not already
@@ -362,6 +454,9 @@ export const getLeadsAsync = async () => {
           allLeads = [...allLeads, ...tagged];
         }
       });
+      if (newestRow?.updated_at) {
+        recordLastEdited('leads_user_all', newestRow.updated_at, newestRow.updated_by);
+      }
       return allLeads;
     } else {
       // Fetch single row for Consultant
@@ -419,10 +514,24 @@ export const getProfilesAsync = async (forceRefresh = false) => {
   try {
     const { data, error } = await supabase
       .from('profiles')
-      .select('id, email, role, created_at')
+      .select('id, email, role, created_at, updated_at, updated_by')
       .order('created_at', { ascending: false });
     if (error) throw error;
     memoryCache.profiles = data || [];
+    let latestRow = null;
+    let latestTime = -1;
+    (memoryCache.profiles || []).forEach(row => {
+      const ts = row.updated_at || row.created_at;
+      if (!ts) return;
+      const t = new Date(ts).getTime();
+      if (!Number.isNaN(t) && t > latestTime) {
+        latestTime = t;
+        latestRow = row;
+      }
+    });
+    if (latestRow) {
+      recordLastEdited('profiles_all', latestRow.updated_at || latestRow.created_at, latestRow.updated_by || null);
+    }
     return memoryCache.profiles;
   } catch (err) {
     if (import.meta.env.DEV) console.error("Error fetching profiles:", err);
@@ -562,15 +671,16 @@ export const getBranchPerformanceAsync = async (forceFetch = false) => {
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data, updated_at')
+      .select('data, updated_at, updated_by')
       .eq('id', 'branchPerformance_v1')
-      .single();
+      .maybeSingle();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
       if (Array.isArray(decrypted) && hasBranchPerformanceValues(decrypted)) {
         if (directData.updated_at) {
           syncMetadata['leads_branchPerformance_v1'] = directData.updated_at;
           await localforage.setItem('sync_metadata', syncMetadata);
+          recordLastEdited('leads_branchPerformance_v1', directData.updated_at, directData.updated_by);
         }
         memoryCache.branchPerformance = decrypted;
         await localforage.setItem('branchPerformance', encryptData(decrypted));
@@ -733,15 +843,16 @@ export const getBranchPerformanceConfigAsync = async (forceFetch = false) => {
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data, updated_at')
+      .select('data, updated_at, updated_by')
       .eq('id', 'branchPerformanceConfig_v1')
-      .single();
+      .maybeSingle();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
       if (Array.isArray(decrypted) && decrypted.length > 0) {
         if (directData.updated_at) {
           syncMetadata['leads_branchPerformanceConfig_v1'] = directData.updated_at;
           await localforage.setItem('sync_metadata', syncMetadata);
+          recordLastEdited('leads_branchPerformanceConfig_v1', directData.updated_at, directData.updated_by);
         }
         memoryCache.branchPerformanceConfig = decrypted;
         await localforage.setItem('branchPerformanceConfig', encryptData(decrypted));
@@ -827,15 +938,16 @@ export const getSydneySalesAsync = async (forceFetch = false) => {
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data, updated_at')
+      .select('data, updated_at, updated_by')
       .eq('id', 'sydneySalesSummary_v1')
-      .single();
+      .maybeSingle();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
       if (Array.isArray(decrypted) && hasSydneySalesValues(decrypted)) {
         if (directData.updated_at) {
           syncMetadata['leads_sydneySalesSummary_v1'] = directData.updated_at;
           await localforage.setItem('sync_metadata', syncMetadata);
+          recordLastEdited('leads_sydneySalesSummary_v1', directData.updated_at, directData.updated_by);
         }
         memoryCache.sydneySalesSummary = decrypted;
         await localforage.setItem('sydneySalesSummary', encryptData(decrypted));
@@ -996,15 +1108,16 @@ export const getSydneySalesConfigAsync = async (forceFetch = false) => {
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data, updated_at')
+      .select('data, updated_at, updated_by')
       .eq('id', 'sydneySalesConfig_v1')
-      .single();
+      .maybeSingle();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
       if (Array.isArray(decrypted) && decrypted.length > 0) {
         if (directData.updated_at) {
           syncMetadata['leads_sydneySalesConfig_v1'] = directData.updated_at;
           await localforage.setItem('sync_metadata', syncMetadata);
+          recordLastEdited('leads_sydneySalesConfig_v1', directData.updated_at, directData.updated_by);
         }
         memoryCache.sydneySalesConfig = decrypted;
         await localforage.setItem('sydneySalesConfig', encryptData(decrypted));

@@ -33,6 +33,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 
 import Toast from './components/Toast';
 import Layout from './components/Layout';
+import LastEditedBanner from './components/LastEditedBanner';
 
 // Lazy loaded heavy components
 const SiteList = React.lazy(() => import('./components/SiteList'));
@@ -828,6 +829,7 @@ function App() {
         </div>
 
         {/* Content Area */}
+        <LastEditedBanner activeTab={activeTab} syncVersion={syncVersion} />
         <React.Suspense fallback={<div className="flex items-center justify-center h-full text-notion-warm-gray-400">Loading module...</div>}>
         {/* Tab Content */}
         {activeTab === 'dashboard' && (
