@@ -151,11 +151,11 @@ const getSingleFromCloud = async (table, id) => {
     const cacheKey = `${table}_${id}`;
     const localTimestamp = syncMetadata[cacheKey];
 
-    // If local version matches or is newer, skip download and return undefined to signal "no change"
+    // If local version matches cloud timestamp exactly, skip download and return undefined to signal "no change"
     if (localTimestamp && cloudTimestamp) {
       const localTime = new Date(localTimestamp).getTime();
       const cloudTime = new Date(cloudTimestamp).getTime();
-      if (localTime >= cloudTime) {
+      if (localTime === cloudTime) {
         return undefined;
       }
     }
@@ -466,9 +466,45 @@ export const hasSydneySalesValues = (rows) => {
   );
 };
 
+export const countBranchPerformanceNonZeroCells = (rows) => {
+  if (!rows || !Array.isArray(rows) || rows.length === 0) return 0;
+  let count = 0;
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object') return;
+    Object.keys(row).forEach(k => {
+      if (k === 'month' || k === 'totals') return;
+      const b = row[k];
+      if (typeof b === 'object' && b !== null) {
+        Object.values(b).forEach(val => {
+          if (val !== undefined && val !== null && val !== '' && Number(val) > 0) {
+            count++;
+          }
+        });
+      }
+    });
+  });
+  return count;
+};
+
+export const countSydneySalesNonZeroCells = (rows) => {
+  if (!rows || !Array.isArray(rows) || rows.length === 0) return 0;
+  let count = 0;
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object') return;
+    Object.keys(row).forEach(k => {
+      if (k === 'month' || k === 'total') return;
+      const val = row[k];
+      if (val !== undefined && val !== null && val !== '' && Number(val) > 0) {
+        count++;
+      }
+    });
+  });
+  return count;
+};
+
 // --- BRANCH PERFORMANCE ---
 export const saveBranchPerformance = async (data, force = false) => {
-  if (!data || !Array.isArray(data)) return;
+  if (!data || !Array.isArray(data)) return false;
   const hasValues = hasBranchPerformanceValues(data);
 
   // Safeguard: Never accidentally wipe existing valid data with an empty save unless explicitly forced
@@ -476,7 +512,7 @@ export const saveBranchPerformance = async (data, force = false) => {
     const existing = memoryCache.branchPerformance || [];
     if (hasBranchPerformanceValues(existing)) {
       console.warn("Prevented saving empty branch performance data over existing non-empty data.");
-      return;
+      return false;
     }
   }
 
@@ -491,63 +527,51 @@ export const saveBranchPerformance = async (data, force = false) => {
   try {
     const { data: { session } } = await supabase.auth.getSession();
     const userId = session?.user?.id;
-    await saveToCloud('leads', 'branchPerformance_v1', data, userId);
+    const savedPrimary = await saveToCloud('leads', 'branchPerformance_v1', data, userId);
 
     // Save cloud snapshot copy that is never overwritten by empty data
-    if (hasValues) {
+    if (hasValues && savedPrimary) {
       await saveToCloud('leads', 'branchPerformance_last_good', data, userId);
     }
+    return savedPrimary;
   } catch (err) {
     if (import.meta.env.DEV) console.error("Error saving branch performance to cloud:", err);
     if (_onSaveError) _onSaveError('Failed to sync data to cloud. Changes saved locally.');
+    return false;
   }
 };
 
-export const getBranchPerformanceAsync = async () => {
-  // 1. Try to fetch standard cloud row
-  const cloudData = await getSingleFromCloud('leads', 'branchPerformance_v1');
-  if (cloudData && Array.isArray(cloudData) && hasBranchPerformanceValues(cloudData)) {
-    memoryCache.branchPerformance = cloudData;
-    await localforage.setItem('branchPerformance', encryptData(cloudData));
-    await localforage.setItem('branchPerformance_backup_last_good', encryptData(cloudData));
-    return cloudData;
-  }
+export const getBranchPerformanceAsync = async (forceFetch = false) => {
+  let cloudData = null;
 
-  // 2. Check in-memory cache if it has real values
-  if (memoryCache.branchPerformance && hasBranchPerformanceValues(memoryCache.branchPerformance)) {
-    return memoryCache.branchPerformance;
-  }
-
-  // 3. Check localforage standard slot
-  const local = await localforage.getItem('branchPerformance');
-  if (local) {
-    const decrypted = decryptData(local);
-    if (decrypted && hasBranchPerformanceValues(decrypted)) {
-      memoryCache.branchPerformance = decrypted;
-      return decrypted;
+  // 1. Standard timestamp-checked fetch when not forcing
+  if (!forceFetch) {
+    cloudData = await getSingleFromCloud('leads', 'branchPerformance_v1');
+    if (cloudData === undefined && hasBranchPerformanceValues(memoryCache.branchPerformance)) {
+      return undefined;
+    }
+    if (Array.isArray(cloudData) && hasBranchPerformanceValues(cloudData)) {
+      memoryCache.branchPerformance = cloudData;
+      await localforage.setItem('branchPerformance', encryptData(cloudData));
+      await localforage.setItem('branchPerformance_backup_last_good', encryptData(cloudData));
+      return cloudData;
     }
   }
 
-  // 4. Check localforage permanent backup slot
-  const localBackup = await localforage.getItem('branchPerformance_backup_last_good');
-  if (localBackup) {
-    const decryptedBackup = decryptData(localBackup);
-    if (decryptedBackup && hasBranchPerformanceValues(decryptedBackup)) {
-      memoryCache.branchPerformance = decryptedBackup;
-      return decryptedBackup;
-    }
-  }
-
-  // 5. Direct-fetch branchPerformance_v1 from Supabase
+  // 2. Direct-fetch branchPerformance_v1 from Supabase (when forceFetch or cloudData was null/empty)
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data')
+      .select('data, updated_at')
       .eq('id', 'branchPerformance_v1')
       .single();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
-      if (decrypted && hasBranchPerformanceValues(decrypted)) {
+      if (Array.isArray(decrypted) && hasBranchPerformanceValues(decrypted)) {
+        if (directData.updated_at) {
+          syncMetadata['leads_branchPerformance_v1'] = directData.updated_at;
+          await localforage.setItem('sync_metadata', syncMetadata);
+        }
         memoryCache.branchPerformance = decrypted;
         await localforage.setItem('branchPerformance', encryptData(decrypted));
         await localforage.setItem('branchPerformance_backup_last_good', encryptData(decrypted));
@@ -558,7 +582,7 @@ export const getBranchPerformanceAsync = async () => {
     if (import.meta.env.DEV) console.error("Error direct-fetching branch performance:", e);
   }
 
-  // 6. Cloud Snapshot Fallback: Fetch branchPerformance_last_good from Supabase
+  // 3. Cloud Snapshot Fallback: Fetch branchPerformance_last_good from Supabase
   try {
     const { data: goodData, error: goodError } = await supabase
       .from('leads')
@@ -567,7 +591,7 @@ export const getBranchPerformanceAsync = async () => {
       .single();
     if (!goodError && goodData?.data) {
       const decrypted = decryptData(goodData.data);
-      if (decrypted && hasBranchPerformanceValues(decrypted)) {
+      if (Array.isArray(decrypted) && hasBranchPerformanceValues(decrypted)) {
         memoryCache.branchPerformance = decrypted;
         await localforage.setItem('branchPerformance', encryptData(decrypted));
         await localforage.setItem('branchPerformance_backup_last_good', encryptData(decrypted));
@@ -578,35 +602,104 @@ export const getBranchPerformanceAsync = async () => {
     if (import.meta.env.DEV) console.error("Error fetching branch performance last_good backup:", e);
   }
 
-  return (cloudData && Array.isArray(cloudData) && cloudData.length > 0) ? cloudData : (memoryCache.branchPerformance || []);
-};
+  // 4. Local fallbacks only if cloud had no values
+  if (memoryCache.branchPerformance && hasBranchPerformanceValues(memoryCache.branchPerformance)) {
+    return memoryCache.branchPerformance;
+  }
 
-export const restoreBranchPerformanceFromBackup = async () => {
-  // 1. Try local backup first
-  const localBackup = await localforage.getItem('branchPerformance_backup_last_good');
-  if (localBackup) {
-    const decrypted = decryptData(localBackup);
-    if (hasBranchPerformanceValues(decrypted)) {
-      await saveBranchPerformance(decrypted, true);
+  const local = await localforage.getItem('branchPerformance');
+  if (local) {
+    const decrypted = decryptData(local);
+    if (decrypted && hasBranchPerformanceValues(decrypted)) {
+      memoryCache.branchPerformance = decrypted;
       return decrypted;
     }
   }
-  // 2. Try cloud backup
-  try {
-    const { data: goodData } = await supabase
-      .from('leads')
-      .select('data')
-      .eq('id', 'branchPerformance_last_good')
-      .single();
-    if (goodData?.data) {
-      const decrypted = decryptData(goodData.data);
-      if (hasBranchPerformanceValues(decrypted)) {
-        await saveBranchPerformance(decrypted, true);
-        return decrypted;
-      }
+
+  const localBackup = await localforage.getItem('branchPerformance_backup_last_good');
+  if (localBackup) {
+    const decryptedBackup = decryptData(localBackup);
+    if (decryptedBackup && hasBranchPerformanceValues(decryptedBackup)) {
+      memoryCache.branchPerformance = decryptedBackup;
+      return decryptedBackup;
     }
-  } catch (e) {}
-  return null;
+  }
+
+  return (Array.isArray(cloudData) && cloudData.length > 0) ? cloudData : (memoryCache.branchPerformance || []);
+};
+
+export const restoreBranchPerformanceFromBackup = async () => {
+  let cloudLive = null;
+  let cloudBackup = null;
+  let cloudConfig = null;
+  let localBackup = null;
+
+  try {
+    const [liveRes, backupRes, configRes, localItem] = await Promise.all([
+      supabase.from('leads').select('data').eq('id', 'branchPerformance_v1').single(),
+      supabase.from('leads').select('data').eq('id', 'branchPerformance_last_good').single(),
+      supabase.from('leads').select('data').eq('id', 'branchPerformanceConfig_v1').single(),
+      localforage.getItem('branchPerformance_backup_last_good')
+    ]);
+
+    if (!liveRes.error && liveRes.data?.data) {
+      const dec = decryptData(liveRes.data.data);
+      if (Array.isArray(dec)) cloudLive = dec;
+    }
+    if (!backupRes.error && backupRes.data?.data) {
+      const dec = decryptData(backupRes.data.data);
+      if (Array.isArray(dec)) cloudBackup = dec;
+    }
+    if (!configRes.error && configRes.data?.data) {
+      const dec = decryptData(configRes.data.data);
+      if (Array.isArray(dec) && dec.length > 0) cloudConfig = dec;
+    }
+    if (localItem) {
+      const dec = decryptData(localItem);
+      if (Array.isArray(dec)) localBackup = dec;
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.error("Error reading backups:", e);
+  }
+
+  const liveCloudCount = countBranchPerformanceNonZeroCells(cloudLive);
+  const candidates = [
+    { source: 'cloud_live', data: cloudLive, count: liveCloudCount },
+    { source: 'cloud_backup', data: cloudBackup, count: countBranchPerformanceNonZeroCells(cloudBackup) },
+    { source: 'local_backup', data: localBackup, count: countBranchPerformanceNonZeroCells(localBackup) }
+  ];
+
+  // Pick highest non-zero cell count (tie-breaker priority: cloud_live > cloud_backup > local_backup)
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i++) {
+    if (candidates[i].count > best.count) {
+      best = candidates[i];
+    }
+  }
+
+  if (!best.data || best.count === 0) {
+    return null;
+  }
+
+  memoryCache.branchPerformance = best.data;
+  await localforage.setItem('branchPerformance', encryptData(best.data));
+  await localforage.setItem('branchPerformance_backup_last_good', encryptData(best.data));
+
+  if (cloudConfig && cloudConfig.length > 0) {
+    memoryCache.branchPerformanceConfig = cloudConfig;
+    await localforage.setItem('branchPerformanceConfig', encryptData(cloudConfig));
+  }
+
+  // Only push back to cloud if we actually recovered richer data than cloud live
+  if (best.count > liveCloudCount) {
+    await saveBranchPerformance(best.data, true);
+  }
+
+  return {
+    data: best.data,
+    config: cloudConfig || getBranchPerformanceConfig(),
+    source: best.source
+  };
 };
 
 export const getBranchPerformance = () => memoryCache.branchPerformance || [];
@@ -624,13 +717,41 @@ export const saveBranchPerformanceConfig = async (data) => {
     if (_onSaveError) _onSaveError('Failed to sync data to cloud. Changes saved locally.');
   }
 };
-export const getBranchPerformanceConfigAsync = async () => {
-  const cloudConfig = await getSingleFromCloud('leads', 'branchPerformanceConfig_v1');
-  if (cloudConfig && Array.isArray(cloudConfig) && cloudConfig.length > 0) {
-    memoryCache.branchPerformanceConfig = cloudConfig;
-    await localforage.setItem('branchPerformanceConfig', encryptData(cloudConfig));
-    return cloudConfig;
+export const getBranchPerformanceConfigAsync = async (forceFetch = false) => {
+  if (!forceFetch) {
+    const cloudConfig = await getSingleFromCloud('leads', 'branchPerformanceConfig_v1');
+    if (cloudConfig === undefined && Array.isArray(memoryCache.branchPerformanceConfig) && memoryCache.branchPerformanceConfig.length > 0) {
+      return undefined;
+    }
+    if (Array.isArray(cloudConfig) && cloudConfig.length > 0) {
+      memoryCache.branchPerformanceConfig = cloudConfig;
+      await localforage.setItem('branchPerformanceConfig', encryptData(cloudConfig));
+      return cloudConfig;
+    }
   }
+
+  try {
+    const { data: directData, error: directError } = await supabase
+      .from('leads')
+      .select('data, updated_at')
+      .eq('id', 'branchPerformanceConfig_v1')
+      .single();
+    if (!directError && directData?.data) {
+      const decrypted = decryptData(directData.data);
+      if (Array.isArray(decrypted) && decrypted.length > 0) {
+        if (directData.updated_at) {
+          syncMetadata['leads_branchPerformanceConfig_v1'] = directData.updated_at;
+          await localforage.setItem('sync_metadata', syncMetadata);
+        }
+        memoryCache.branchPerformanceConfig = decrypted;
+        await localforage.setItem('branchPerformanceConfig', encryptData(decrypted));
+        return decrypted;
+      }
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.error("Error direct-fetching branch performance config:", e);
+  }
+
   if (memoryCache.branchPerformanceConfig && memoryCache.branchPerformanceConfig.length > 0) {
     return memoryCache.branchPerformanceConfig;
   }
@@ -642,30 +763,13 @@ export const getBranchPerformanceConfigAsync = async () => {
       return decrypted;
     }
   }
-  try {
-    const { data: directData, error: directError } = await supabase
-      .from('leads')
-      .select('data')
-      .eq('id', 'branchPerformanceConfig_v1')
-      .single();
-    if (!directError && directData?.data) {
-      const decrypted = decryptData(directData.data);
-      if (decrypted && decrypted.length > 0) {
-        memoryCache.branchPerformanceConfig = decrypted;
-        await localforage.setItem('branchPerformanceConfig', encryptData(decrypted));
-        return decrypted;
-      }
-    }
-  } catch (e) {
-    if (import.meta.env.DEV) console.error("Error direct-fetching branch performance config:", e);
-  }
-  return (memoryCache.branchPerformanceConfig && memoryCache.branchPerformanceConfig.length > 0) ? memoryCache.branchPerformanceConfig : null;
+  return null;
 };
 export const getBranchPerformanceConfig = () => (memoryCache.branchPerformanceConfig && memoryCache.branchPerformanceConfig.length > 0) ? memoryCache.branchPerformanceConfig : null;
 
 // --- SYDNEY SALES SUMMARY ---
 export const saveSydneySales = async (data, force = false) => {
-  if (!data || !Array.isArray(data)) return;
+  if (!data || !Array.isArray(data)) return false;
   const hasValues = hasSydneySalesValues(data);
 
   // Safeguard: Never accidentally wipe existing valid data with an empty save unless explicitly forced
@@ -673,7 +777,7 @@ export const saveSydneySales = async (data, force = false) => {
     const existing = memoryCache.sydneySalesSummary || [];
     if (hasSydneySalesValues(existing)) {
       console.warn("Prevented saving empty sydney sales data over existing non-empty data.");
-      return;
+      return false;
     }
   }
 
@@ -688,63 +792,51 @@ export const saveSydneySales = async (data, force = false) => {
   try {
     const { data: { session } } = await supabase.auth.getSession();
     const userId = session?.user?.id;
-    await saveToCloud('leads', 'sydneySalesSummary_v1', data, userId);
+    const savedPrimary = await saveToCloud('leads', 'sydneySalesSummary_v1', data, userId);
 
     // Save cloud snapshot copy that is never overwritten by empty data
-    if (hasValues) {
+    if (hasValues && savedPrimary) {
       await saveToCloud('leads', 'sydneySalesSummary_last_good', data, userId);
     }
+    return savedPrimary;
   } catch (err) {
     if (import.meta.env.DEV) console.error("Error saving sydney sales to cloud:", err);
     if (_onSaveError) _onSaveError('Failed to sync data to cloud. Changes saved locally.');
+    return false;
   }
 };
 
-export const getSydneySalesAsync = async () => {
-  // 1. Try to fetch standard cloud row
-  const cloudData = await getSingleFromCloud('leads', 'sydneySalesSummary_v1');
-  if (cloudData && Array.isArray(cloudData) && hasSydneySalesValues(cloudData)) {
-    memoryCache.sydneySalesSummary = cloudData;
-    await localforage.setItem('sydneySalesSummary', encryptData(cloudData));
-    await localforage.setItem('sydneySalesSummary_backup_last_good', encryptData(cloudData));
-    return cloudData;
-  }
+export const getSydneySalesAsync = async (forceFetch = false) => {
+  let cloudData = null;
 
-  // 2. Check in-memory cache if it has real values
-  if (memoryCache.sydneySalesSummary && hasSydneySalesValues(memoryCache.sydneySalesSummary)) {
-    return memoryCache.sydneySalesSummary;
-  }
-
-  // 3. Check localforage standard slot
-  const local = await localforage.getItem('sydneySalesSummary');
-  if (local) {
-    const decrypted = decryptData(local);
-    if (decrypted && hasSydneySalesValues(decrypted)) {
-      memoryCache.sydneySalesSummary = decrypted;
-      return decrypted;
+  // 1. Standard timestamp-checked fetch when not forcing
+  if (!forceFetch) {
+    cloudData = await getSingleFromCloud('leads', 'sydneySalesSummary_v1');
+    if (cloudData === undefined && hasSydneySalesValues(memoryCache.sydneySalesSummary)) {
+      return undefined;
+    }
+    if (Array.isArray(cloudData) && hasSydneySalesValues(cloudData)) {
+      memoryCache.sydneySalesSummary = cloudData;
+      await localforage.setItem('sydneySalesSummary', encryptData(cloudData));
+      await localforage.setItem('sydneySalesSummary_backup_last_good', encryptData(cloudData));
+      return cloudData;
     }
   }
 
-  // 4. Check localforage permanent backup slot
-  const localBackup = await localforage.getItem('sydneySalesSummary_backup_last_good');
-  if (localBackup) {
-    const decryptedBackup = decryptData(localBackup);
-    if (decryptedBackup && hasSydneySalesValues(decryptedBackup)) {
-      memoryCache.sydneySalesSummary = decryptedBackup;
-      return decryptedBackup;
-    }
-  }
-
-  // 5. Direct-fetch sydneySalesSummary_v1 from Supabase
+  // 2. Direct-fetch sydneySalesSummary_v1 from Supabase
   try {
     const { data: directData, error: directError } = await supabase
       .from('leads')
-      .select('data')
+      .select('data, updated_at')
       .eq('id', 'sydneySalesSummary_v1')
       .single();
     if (!directError && directData?.data) {
       const decrypted = decryptData(directData.data);
-      if (decrypted && hasSydneySalesValues(decrypted)) {
+      if (Array.isArray(decrypted) && hasSydneySalesValues(decrypted)) {
+        if (directData.updated_at) {
+          syncMetadata['leads_sydneySalesSummary_v1'] = directData.updated_at;
+          await localforage.setItem('sync_metadata', syncMetadata);
+        }
         memoryCache.sydneySalesSummary = decrypted;
         await localforage.setItem('sydneySalesSummary', encryptData(decrypted));
         await localforage.setItem('sydneySalesSummary_backup_last_good', encryptData(decrypted));
@@ -755,7 +847,7 @@ export const getSydneySalesAsync = async () => {
     if (import.meta.env.DEV) console.error("Error direct-fetching sydney sales:", e);
   }
 
-  // 6. Cloud Snapshot Fallback: Fetch sydneySalesSummary_last_good from Supabase
+  // 3. Cloud Snapshot Fallback: Fetch sydneySalesSummary_last_good from Supabase
   try {
     const { data: goodData, error: goodError } = await supabase
       .from('leads')
@@ -764,7 +856,7 @@ export const getSydneySalesAsync = async () => {
       .single();
     if (!goodError && goodData?.data) {
       const decrypted = decryptData(goodData.data);
-      if (decrypted && hasSydneySalesValues(decrypted)) {
+      if (Array.isArray(decrypted) && hasSydneySalesValues(decrypted)) {
         memoryCache.sydneySalesSummary = decrypted;
         await localforage.setItem('sydneySalesSummary', encryptData(decrypted));
         await localforage.setItem('sydneySalesSummary_backup_last_good', encryptData(decrypted));
@@ -775,35 +867,102 @@ export const getSydneySalesAsync = async () => {
     if (import.meta.env.DEV) console.error("Error fetching sydney sales last_good backup:", e);
   }
 
-  return (cloudData && Array.isArray(cloudData) && cloudData.length > 0) ? cloudData : (memoryCache.sydneySalesSummary || []);
-};
+  // 4. Local fallbacks only if cloud had no values
+  if (memoryCache.sydneySalesSummary && hasSydneySalesValues(memoryCache.sydneySalesSummary)) {
+    return memoryCache.sydneySalesSummary;
+  }
 
-export const restoreSydneySalesFromBackup = async () => {
-  // 1. Try local backup first
-  const localBackup = await localforage.getItem('sydneySalesSummary_backup_last_good');
-  if (localBackup) {
-    const decrypted = decryptData(localBackup);
-    if (hasSydneySalesValues(decrypted)) {
-      await saveSydneySales(decrypted, true);
+  const local = await localforage.getItem('sydneySalesSummary');
+  if (local) {
+    const decrypted = decryptData(local);
+    if (decrypted && hasSydneySalesValues(decrypted)) {
+      memoryCache.sydneySalesSummary = decrypted;
       return decrypted;
     }
   }
-  // 2. Try cloud backup
-  try {
-    const { data: goodData } = await supabase
-      .from('leads')
-      .select('data')
-      .eq('id', 'sydneySalesSummary_last_good')
-      .single();
-    if (goodData?.data) {
-      const decrypted = decryptData(goodData.data);
-      if (hasSydneySalesValues(decrypted)) {
-        await saveSydneySales(decrypted, true);
-        return decrypted;
-      }
+
+  const localBackup = await localforage.getItem('sydneySalesSummary_backup_last_good');
+  if (localBackup) {
+    const decryptedBackup = decryptData(localBackup);
+    if (decryptedBackup && hasSydneySalesValues(decryptedBackup)) {
+      memoryCache.sydneySalesSummary = decryptedBackup;
+      return decryptedBackup;
     }
-  } catch (e) {}
-  return null;
+  }
+
+  return (Array.isArray(cloudData) && cloudData.length > 0) ? cloudData : (memoryCache.sydneySalesSummary || []);
+};
+
+export const restoreSydneySalesFromBackup = async () => {
+  let cloudLive = null;
+  let cloudBackup = null;
+  let cloudConfig = null;
+  let localBackup = null;
+
+  try {
+    const [liveRes, backupRes, configRes, localItem] = await Promise.all([
+      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_v1').single(),
+      supabase.from('leads').select('data').eq('id', 'sydneySalesSummary_last_good').single(),
+      supabase.from('leads').select('data').eq('id', 'sydneySalesConfig_v1').single(),
+      localforage.getItem('sydneySalesSummary_backup_last_good')
+    ]);
+
+    if (!liveRes.error && liveRes.data?.data) {
+      const dec = decryptData(liveRes.data.data);
+      if (Array.isArray(dec)) cloudLive = dec;
+    }
+    if (!backupRes.error && backupRes.data?.data) {
+      const dec = decryptData(backupRes.data.data);
+      if (Array.isArray(dec)) cloudBackup = dec;
+    }
+    if (!configRes.error && configRes.data?.data) {
+      const dec = decryptData(configRes.data.data);
+      if (Array.isArray(dec) && dec.length > 0) cloudConfig = dec;
+    }
+    if (localItem) {
+      const dec = decryptData(localItem);
+      if (Array.isArray(dec)) localBackup = dec;
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.error("Error reading sydney sales backups:", e);
+  }
+
+  const liveCloudCount = countSydneySalesNonZeroCells(cloudLive);
+  const candidates = [
+    { source: 'cloud_live', data: cloudLive, count: liveCloudCount },
+    { source: 'cloud_backup', data: cloudBackup, count: countSydneySalesNonZeroCells(cloudBackup) },
+    { source: 'local_backup', data: localBackup, count: countSydneySalesNonZeroCells(localBackup) }
+  ];
+
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i++) {
+    if (candidates[i].count > best.count) {
+      best = candidates[i];
+    }
+  }
+
+  if (!best.data || best.count === 0) {
+    return null;
+  }
+
+  memoryCache.sydneySalesSummary = best.data;
+  await localforage.setItem('sydneySalesSummary', encryptData(best.data));
+  await localforage.setItem('sydneySalesSummary_backup_last_good', encryptData(best.data));
+
+  if (cloudConfig && cloudConfig.length > 0) {
+    memoryCache.sydneySalesConfig = cloudConfig;
+    await localforage.setItem('sydneySalesConfig', encryptData(cloudConfig));
+  }
+
+  if (best.count > liveCloudCount) {
+    await saveSydneySales(best.data, true);
+  }
+
+  return {
+    data: best.data,
+    config: cloudConfig || getSydneySalesConfig(),
+    source: best.source
+  };
 };
 
 export const getSydneySales = () => memoryCache.sydneySalesSummary || [];
@@ -821,13 +980,41 @@ export const saveSydneySalesConfig = async (data) => {
     if (_onSaveError) _onSaveError('Failed to sync data to cloud. Changes saved locally.');
   }
 };
-export const getSydneySalesConfigAsync = async () => {
-  const cloudConfig = await getSingleFromCloud('leads', 'sydneySalesConfig_v1');
-  if (cloudConfig && Array.isArray(cloudConfig) && cloudConfig.length > 0) {
-    memoryCache.sydneySalesConfig = cloudConfig;
-    await localforage.setItem('sydneySalesConfig', encryptData(cloudConfig));
-    return cloudConfig;
+export const getSydneySalesConfigAsync = async (forceFetch = false) => {
+  if (!forceFetch) {
+    const cloudConfig = await getSingleFromCloud('leads', 'sydneySalesConfig_v1');
+    if (cloudConfig === undefined && Array.isArray(memoryCache.sydneySalesConfig) && memoryCache.sydneySalesConfig.length > 0) {
+      return undefined;
+    }
+    if (Array.isArray(cloudConfig) && cloudConfig.length > 0) {
+      memoryCache.sydneySalesConfig = cloudConfig;
+      await localforage.setItem('sydneySalesConfig', encryptData(cloudConfig));
+      return cloudConfig;
+    }
   }
+
+  try {
+    const { data: directData, error: directError } = await supabase
+      .from('leads')
+      .select('data, updated_at')
+      .eq('id', 'sydneySalesConfig_v1')
+      .single();
+    if (!directError && directData?.data) {
+      const decrypted = decryptData(directData.data);
+      if (Array.isArray(decrypted) && decrypted.length > 0) {
+        if (directData.updated_at) {
+          syncMetadata['leads_sydneySalesConfig_v1'] = directData.updated_at;
+          await localforage.setItem('sync_metadata', syncMetadata);
+        }
+        memoryCache.sydneySalesConfig = decrypted;
+        await localforage.setItem('sydneySalesConfig', encryptData(decrypted));
+        return decrypted;
+      }
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.error("Error direct-fetching sydney sales config:", e);
+  }
+
   if (memoryCache.sydneySalesConfig && memoryCache.sydneySalesConfig.length > 0) {
     return memoryCache.sydneySalesConfig;
   }
@@ -839,24 +1026,7 @@ export const getSydneySalesConfigAsync = async () => {
       return decrypted;
     }
   }
-  try {
-    const { data: directData, error: directError } = await supabase
-      .from('leads')
-      .select('data')
-      .eq('id', 'sydneySalesConfig_v1')
-      .single();
-    if (!directError && directData?.data) {
-      const decrypted = decryptData(directData.data);
-      if (decrypted && decrypted.length > 0) {
-        memoryCache.sydneySalesConfig = decrypted;
-        await localforage.setItem('sydneySalesConfig', encryptData(decrypted));
-        return decrypted;
-      }
-    }
-  } catch (e) {
-    if (import.meta.env.DEV) console.error("Error direct-fetching sydney sales config:", e);
-  }
-  return (memoryCache.sydneySalesConfig && memoryCache.sydneySalesConfig.length > 0) ? memoryCache.sydneySalesConfig : null;
+  return null;
 };
 export const getSydneySalesConfig = () => (memoryCache.sydneySalesConfig && memoryCache.sydneySalesConfig.length > 0) ? memoryCache.sydneySalesConfig : null;
 

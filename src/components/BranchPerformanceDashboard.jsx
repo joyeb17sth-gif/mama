@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   getBranchPerformance, 
   saveBranchPerformance, 
@@ -118,12 +118,25 @@ const formatNumber = (val) => {
   return Number(val).toLocaleString('en-US');
 };
 
-export default function BranchPerformanceDashboard() {
+export default function BranchPerformanceDashboard({ syncVersion = 0 }) {
   const [config, setConfig] = useState(DEFAULT_CONFIG);
   const [data, setData] = useState([]);
   const [isEditing, setIsEditing] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [editingConfig, setEditingConfig] = useState([]);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const isEditingRef = useRef(false);
+  const isConfigModalOpenRef = useRef(false);
+  const importFileInputRef = useRef(null);
+
+  useEffect(() => {
+    isEditingRef.current = isEditing;
+  }, [isEditing]);
+
+  useEffect(() => {
+    isConfigModalOpenRef.current = isConfigModalOpen;
+  }, [isConfigModalOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -139,40 +152,49 @@ export default function BranchPerformanceDashboard() {
     let isMounted = true;
 
     const loadData = async () => {
-      // 1. Load config
-      let loadedConfig = getBranchPerformanceConfig();
-      if (!loadedConfig || loadedConfig.length === 0) {
-        loadedConfig = await getBranchPerformanceConfigAsync();
-      }
-      if (isMounted && loadedConfig && loadedConfig.length > 0) {
-        setConfig(loadedConfig);
+      // 1. Render cached config & data immediately for instant UI
+      const cachedConfig = getBranchPerformanceConfig();
+      if (isMounted && cachedConfig && cachedConfig.length > 0 && !isConfigModalOpenRef.current) {
+        setConfig(cachedConfig);
       }
 
-      // 2. Load data
-      let loadedData = getBranchPerformance();
-      if (!loadedData || loadedData.length === 0) {
-        loadedData = await getBranchPerformanceAsync();
+      const cachedData = getBranchPerformance();
+      if (isMounted && cachedData && Array.isArray(cachedData) && cachedData.length > 0 && !isEditingRef.current) {
+        setData(cachedData);
       }
-      if (isMounted) {
-        if (loadedData && Array.isArray(loadedData) && loadedData.length > 0) {
-          setData(loadedData);
-        } else {
-          // Initialize blank data dynamically only if state doesn't have data
-          setData(prev => {
-            if (prev && prev.length > 0) return prev;
-            const activeConfig = (loadedConfig && loadedConfig.length > 0) ? loadedConfig : DEFAULT_CONFIG;
-            return MONTHS.map(month => {
-              const rowObj = { month };
-              activeConfig.forEach(branch => {
-                rowObj[branch.id] = {};
-                branch.metrics.forEach(m => {
-                  rowObj[branch.id][m.id] = 0;
-                });
+
+      // 2. Always fetch fresh config & data from Supabase cloud on mount
+      const [freshConfig, freshData] = await Promise.all([
+        getBranchPerformanceConfigAsync(true),
+        getBranchPerformanceAsync(true)
+      ]);
+
+      if (!isMounted || isEditingRef.current || isConfigModalOpenRef.current) return;
+
+      if (Array.isArray(freshConfig) && freshConfig.length > 0) {
+        setConfig(freshConfig);
+      }
+
+      if (Array.isArray(freshData) && freshData.length > 0) {
+        setData(freshData);
+      } else if (!cachedData || cachedData.length === 0) {
+        // Initialize blank data dynamically only if neither cache nor cloud had data
+        setData(prev => {
+          if (prev && prev.length > 0) return prev;
+          const activeConfig = (Array.isArray(freshConfig) && freshConfig.length > 0)
+            ? freshConfig
+            : (cachedConfig && cachedConfig.length > 0 ? cachedConfig : DEFAULT_CONFIG);
+          return MONTHS.map(month => {
+            const rowObj = { month };
+            activeConfig.forEach(branch => {
+              rowObj[branch.id] = {};
+              branch.metrics.forEach(m => {
+                rowObj[branch.id][m.id] = 0;
               });
-              return rowObj;
             });
+            return rowObj;
           });
-        }
+        });
       }
     };
     loadData();
@@ -182,17 +204,75 @@ export default function BranchPerformanceDashboard() {
     };
   }, []);
 
+  // Refresh state when background/force sync brings in newer cloud data
+  useEffect(() => {
+    if (syncVersion === 0 || isEditing || isConfigModalOpen) return;
+    const syncedConfig = getBranchPerformanceConfig();
+    if (syncedConfig && syncedConfig.length > 0) {
+      setConfig(syncedConfig);
+    }
+    const syncedData = getBranchPerformance();
+    if (syncedData && Array.isArray(syncedData) && syncedData.length > 0) {
+      setData(syncedData);
+    }
+  }, [syncVersion, isEditing, isConfigModalOpen]);
+
   const handleRestoreBackup = async () => {
     const confirmRestore = window.confirm(
-      "Do you want to restore the last saved backup of Branch Performance numbers?"
+      "Do you want to restore the latest Branch Performance snapshot from cloud/backup?"
     );
     if (!confirmRestore) return;
     const restored = await restoreBranchPerformanceFromBackup();
-    if (restored && Array.isArray(restored) && restored.length > 0) {
-      setData(restored);
-      alert("Previous backup successfully restored!");
+    if (restored?.data && Array.isArray(restored.data) && restored.data.length > 0) {
+      if (Array.isArray(restored.config) && restored.config.length > 0) {
+        setConfig(restored.config);
+      }
+      setData(restored.data);
+      const sourceLabel =
+        restored.source === 'cloud_live' ? 'Cloud Live Data' :
+        restored.source === 'cloud_backup' ? 'Cloud Backup Snapshot' :
+        'Local Backup';
+      alert(`Data successfully restored from ${sourceLabel}!`);
     } else {
       alert("No non-empty backup was found.");
+    }
+  };
+
+  const handleImportBackup = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const importedData = Array.isArray(parsed) ? parsed : parsed?.data;
+      const importedConfig = Array.isArray(parsed?.config) && parsed.config.length > 0 ? parsed.config : null;
+
+      if (parsed?.type && parsed.type !== 'branchPerformance') {
+        alert("This file is not a Branch Performance backup.");
+        return;
+      }
+      if (!Array.isArray(importedData) || importedData.length === 0) {
+        alert("Backup file contains no valid Branch Performance rows.");
+        return;
+      }
+
+      const confirmImport = window.confirm(
+        `Import Branch Performance backup from "${file.name}"? This will update both your view and the cloud database.`
+      );
+      if (!confirmImport) return;
+
+      if (importedConfig) {
+        setConfig(importedConfig);
+        await saveBranchPerformanceConfig(importedConfig);
+      }
+      setData(importedData);
+      await saveBranchPerformance(importedData, true);
+      alert("Backup successfully imported and synced to cloud!");
+    } catch (err) {
+      console.error("Failed to import backup:", err);
+      alert("Invalid backup JSON file.");
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -213,23 +293,28 @@ export default function BranchPerformanceDashboard() {
     URL.revokeObjectURL(url);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (isSaving) return;
     // Safety check: Don't allow accidental wipe of cloud data
     const hasValues = hasBranchPerformanceValues(data);
     const cachedData = getBranchPerformance();
     const cachedHasValues = hasBranchPerformanceValues(cachedData);
 
-    if (!hasValues && cachedHasValues) {
-      const confirmSave = window.confirm(
-        "WARNING: The current table has no performance values entered. To prevent accidental data loss, existing backup data will be preserved. Do you really want to clear the active view?"
-      );
-      if (!confirmSave) return;
-      saveBranchPerformance(data, true);
-    } else {
-      saveBranchPerformance(data);
+    setIsSaving(true);
+    try {
+      if (!hasValues && cachedHasValues) {
+        const confirmSave = window.confirm(
+          "WARNING: The current table has no performance values entered. To prevent accidental data loss, existing backup data will be preserved. Do you really want to clear the active view?"
+        );
+        if (!confirmSave) return;
+        await saveBranchPerformance(data, true);
+      } else {
+        await saveBranchPerformance(data);
+      }
+      setIsEditing(false);
+    } finally {
+      setIsSaving(false);
     }
-
-    setIsEditing(false);
   };
 
   const handleCancel = () => {
@@ -363,25 +448,31 @@ export default function BranchPerformanceDashboard() {
     setIsConfigModalOpen(true);
   };
 
-  const saveConfig = () => {
-    setConfig(editingConfig);
-    saveBranchPerformanceConfig(editingConfig);
-    
-    // Auto-patch missing properties in existing data for new branches/metrics
-    const patchedData = data.map(row => {
-      const newRow = { ...row };
-      editingConfig.forEach(branch => {
-        if (!newRow[branch.id]) newRow[branch.id] = {};
-        branch.metrics.forEach(m => {
-          if (newRow[branch.id][m.id] === undefined) newRow[branch.id][m.id] = 0;
+  const saveConfig = async () => {
+    if (isSaving) return;
+    setIsSaving(true);
+    try {
+      setConfig(editingConfig);
+      await saveBranchPerformanceConfig(editingConfig);
+      
+      // Auto-patch missing properties in existing data for new branches/metrics
+      const patchedData = data.map(row => {
+        const newRow = { ...row };
+        editingConfig.forEach(branch => {
+          if (!newRow[branch.id]) newRow[branch.id] = {};
+          branch.metrics.forEach(m => {
+            if (newRow[branch.id][m.id] === undefined) newRow[branch.id][m.id] = 0;
+          });
         });
+        return newRow;
       });
-      return newRow;
-    });
-    setData(patchedData);
-    saveBranchPerformance(patchedData); // Resave data immediately with structure patched
-    
-    setIsConfigModalOpen(false);
+      setData(patchedData);
+      await saveBranchPerformance(patchedData); // Resave data immediately with structure patched
+      
+      setIsConfigModalOpen(false);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const addBranch = () => {
@@ -430,8 +521,23 @@ export default function BranchPerformanceDashboard() {
           Branch Performance Matrix
         </h2>
         <div className="flex gap-2">
+          <input
+            ref={importFileInputRef}
+            type="file"
+            accept=".json"
+            onChange={handleImportBackup}
+            className="hidden"
+          />
           {!isEditing && (
             <>
+              <button 
+                onClick={() => importFileInputRef.current?.click()}
+                title="Import a previously exported Branch Performance backup JSON file"
+                className="px-3 py-2 text-sm font-medium text-zinc-700 bg-white border border-zinc-300 rounded hover:bg-zinc-50 transition-colors flex items-center gap-1.5"
+              >
+                <svg className="w-4 h-4 text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
+                Import
+              </button>
               <button 
                 onClick={handleExportBackup}
                 title="Download backup file of current Branch Performance data"
@@ -461,15 +567,17 @@ export default function BranchPerformanceDashboard() {
             <>
               <button 
                 onClick={handleCancel}
-                className="px-4 py-2 text-sm font-medium text-zinc-700 bg-white border border-zinc-300 rounded hover:bg-zinc-50 transition-colors"
+                disabled={isSaving}
+                className="px-4 py-2 text-sm font-medium text-zinc-700 bg-white border border-zinc-300 rounded hover:bg-zinc-50 transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button 
                 onClick={handleSave}
-                className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded hover:bg-blue-700 transition-colors"
+                disabled={isSaving}
+                className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded hover:bg-blue-700 transition-colors disabled:opacity-50"
               >
-                Save Changes
+                {isSaving ? 'Saving...' : 'Save Changes'}
               </button>
             </>
           ) : (

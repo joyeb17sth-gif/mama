@@ -113,13 +113,16 @@ function App() {
   const syncDataRef = React.useRef(null);
   const isSyncInProgress = React.useRef(false);
 
-  const syncData = async () => {
-    if (!isAuthenticated() || isSyncInProgress.current) return;
+  const syncData = async (overrideRole = null) => {
+    if (isSyncInProgress.current) return;
+    const authed = await isAuthenticated();
+    if (!authed) return;
     isSyncInProgress.current = true;
     setIsSyncing(true);
     setSyncError(null);
     try {
-      const role = (simulatedRole || userProfileData.role)?.toLowerCase() || 'user';
+      const effectiveOverride = typeof overrideRole === 'string' ? overrideRole : null;
+      const role = (effectiveOverride || simulatedRole || userProfileData.role)?.toLowerCase() || 'user';
 
       let cloudSites, cloudPeriodicalTasks, cloudProfitLoss, cloudLeads, cloudLeadReports, cloudLeadCounselors, cloudStaffProductivityReports;
       let cloudBranchPerformance, cloudBranchPerformanceConfig, cloudSydneySales, cloudSydneySalesConfig;
@@ -405,10 +408,10 @@ function App() {
 
       if (authStatus) {
         // Fetch user info securely
+        let resolvedRole = 'user';
         const { data: { session } } = await supabase.auth.getSession();
         if (session && session.user) {
           const email = session.user.email;
-          let role = 'user';
 
           try {
             const { data: profile, error: profileError } = await supabase.from('profiles').select('role').eq('id', session.user.id).single();
@@ -421,23 +424,23 @@ function App() {
                 role: 'user'
               });
             } else if (profile && profile.role) {
-              role = profile.role;
+              resolvedRole = profile.role;
             }
           } catch (e) {
             if (import.meta.env.DEV) console.error('Profile check failed:', e);
           }
-          setUserProfileData({ name: email, role });
-          setIsAdmin(role === 'admin');
+          setUserProfileData({ name: email, role: resolvedRole });
+          setIsAdmin(resolvedRole === 'admin');
         }
 
         setSites(getSites());
         setPeriodicalTasks(getPeriodicalTasks());
         setLeads(getLeads());
 
-        // Incremental sync on login — only downloads data that's newer than local cache
+        // Incremental sync on login — pass resolvedRole directly to avoid stale closure
         // (clearSyncTimestamps is only called on explicit "Force Sync" button click)
         if (document.visibilityState === 'visible') {
-          syncDataRef.current?.();
+          syncDataRef.current?.(resolvedRole);
         }
 
         // Debounced focus / visible trigger to prevent stacking syncs
@@ -671,7 +674,6 @@ function App() {
       setShowForgotPassword(true);
     } else {
       setAuthenticatedState(true);
-      syncData();
     }
   };
 
@@ -783,7 +785,6 @@ function App() {
           onComplete={() => {
             setShowResetPassword(false);
             setAuthenticatedState(true);
-            syncData();
           }} 
         />
       );
@@ -795,7 +796,6 @@ function App() {
           onLogin={() => {
             setShowForgotPassword(false);
             setAuthenticatedState(true);
-            syncData();
           }}
         />
       );
@@ -973,12 +973,12 @@ function App() {
 
         {/* Branch Performance Tab (Main Admin Only) */}
         {activeTab === 'branch-performance' && hasPermission('branch-performance') && (
-          <BranchPerformanceDashboard />
+          <BranchPerformanceDashboard syncVersion={syncVersion} />
         )}
 
         {/* Sydney Sales Tab (Main Admin Only) */}
         {activeTab === 'sydney-sales' && hasPermission('sydney-sales') && (
-          <SydneySalesSummary />
+          <SydneySalesSummary syncVersion={syncVersion} />
         )}
         </React.Suspense>
       </Layout>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   getSydneySales, 
   saveSydneySales, 
@@ -45,7 +45,7 @@ const formatCurrency = (val) => {
   return '$' + Number(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
-export default function SydneySalesSummary() {
+export default function SydneySalesSummary({ syncVersion = 0 }) {
   const [columns, setColumns] = useState(DEFAULT_COLUMNS);
   const [data, setData] = useState([]);
   const [isEditing, setIsEditing] = useState(false);
@@ -53,6 +53,18 @@ export default function SydneySalesSummary() {
   
   // Config Modal State
   const [editingColumns, setEditingColumns] = useState([]);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const isEditingRef = useRef(false);
+  const isConfigModalOpenRef = useRef(false);
+
+  useEffect(() => {
+    isEditingRef.current = isEditing;
+  }, [isEditing]);
+
+  useEffect(() => {
+    isConfigModalOpenRef.current = isConfigModalOpen;
+  }, [isConfigModalOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -68,28 +80,34 @@ export default function SydneySalesSummary() {
     let isMounted = true;
 
     const loadConfigAndData = async () => {
-      // 1. Load Config
-      let config = getSydneySalesConfig();
-      if (!config || config.length === 0) {
-        config = await getSydneySalesConfigAsync();
-      }
-      if (isMounted && config && config.length > 0) {
-        setColumns(config);
+      // 1. Render cached config & data immediately for instant UI
+      const cachedConfig = getSydneySalesConfig();
+      if (isMounted && cachedConfig && cachedConfig.length > 0 && !isConfigModalOpenRef.current) {
+        setColumns(cachedConfig);
       }
 
-      // 2. Load Data
-      let loadedData = getSydneySales();
-      if (!loadedData || loadedData.length === 0) {
-        loadedData = await getSydneySalesAsync();
+      const cachedData = getSydneySales();
+      if (isMounted && cachedData && Array.isArray(cachedData) && cachedData.length > 0 && !isEditingRef.current) {
+        setData(cachedData);
       }
-      
-      if (isMounted) {
-        if (loadedData && Array.isArray(loadedData) && loadedData.length > 0) {
-          setData(loadedData);
-        } else {
-          // Never wipe out if previous state already has data!
-          setData(prev => (prev && prev.length > 0 ? prev : MONTHS.map(month => ({ month }))));
-        }
+
+      // 2. Always fetch fresh config & data from Supabase cloud on mount
+      const [freshConfig, freshData] = await Promise.all([
+        getSydneySalesConfigAsync(true),
+        getSydneySalesAsync(true)
+      ]);
+
+      if (!isMounted || isEditingRef.current || isConfigModalOpenRef.current) return;
+
+      if (Array.isArray(freshConfig) && freshConfig.length > 0) {
+        setColumns(freshConfig);
+      }
+
+      if (Array.isArray(freshData) && freshData.length > 0) {
+        setData(freshData);
+      } else if (!cachedData || cachedData.length === 0) {
+        // Never wipe out if previous state already has data!
+        setData(prev => (prev && prev.length > 0 ? prev : MONTHS.map(month => ({ month }))));
       }
     };
 
@@ -100,15 +118,35 @@ export default function SydneySalesSummary() {
     };
   }, []);
 
+  // Refresh state when background/force sync brings in newer cloud data
+  useEffect(() => {
+    if (syncVersion === 0 || isEditing || isConfigModalOpen) return;
+    const syncedConfig = getSydneySalesConfig();
+    if (syncedConfig && syncedConfig.length > 0) {
+      setColumns(syncedConfig);
+    }
+    const syncedData = getSydneySales();
+    if (syncedData && Array.isArray(syncedData) && syncedData.length > 0) {
+      setData(syncedData);
+    }
+  }, [syncVersion, isEditing, isConfigModalOpen]);
+
   const handleRestoreBackup = async () => {
     const confirmRestore = window.confirm(
-      "Do you want to restore the last saved backup of Sydney Sales numbers?"
+      "Do you want to restore the latest Sydney Sales snapshot from cloud/backup?"
     );
     if (!confirmRestore) return;
     const restored = await restoreSydneySalesFromBackup();
-    if (restored && Array.isArray(restored) && restored.length > 0) {
-      setData(restored);
-      alert("Previous backup successfully restored!");
+    if (restored?.data && Array.isArray(restored.data) && restored.data.length > 0) {
+      if (Array.isArray(restored.config) && restored.config.length > 0) {
+        setColumns(restored.config);
+      }
+      setData(restored.data);
+      const sourceLabel =
+        restored.source === 'cloud_live' ? 'Cloud Live Data' :
+        restored.source === 'cloud_backup' ? 'Cloud Backup Snapshot' :
+        'Local Backup';
+      alert(`Data successfully restored from ${sourceLabel}!`);
     } else {
       alert("No non-empty backup was found.");
     }
@@ -131,23 +169,29 @@ export default function SydneySalesSummary() {
     URL.revokeObjectURL(url);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (isSaving) return;
     // Safety check: Don't allow accidental wipe of cloud data
     const hasValues = hasSydneySalesValues(data);
     const cachedData = getSydneySales();
     const cachedHasValues = hasSydneySalesValues(cachedData);
 
-    if (!hasValues && cachedHasValues) {
-      const confirmSave = window.confirm(
-        "WARNING: The current table has no sales numbers entered. To prevent accidental data loss, existing backup data will be preserved. Do you really want to clear the active view?"
-      );
-      if (!confirmSave) return;
-      saveSydneySales(data, true);
-    } else {
-      saveSydneySales(data);
-    }
+    setIsSaving(true);
+    try {
+      if (!hasValues && cachedHasValues) {
+        const confirmSave = window.confirm(
+          "WARNING: The current table has no sales numbers entered. To prevent accidental data loss, existing backup data will be preserved. Do you really want to clear the active view?"
+        );
+        if (!confirmSave) return;
+        await saveSydneySales(data, true);
+      } else {
+        await saveSydneySales(data);
+      }
 
-    setIsEditing(false);
+      setIsEditing(false);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleCancel = () => {
@@ -221,10 +265,16 @@ export default function SydneySalesSummary() {
     setIsConfigModalOpen(true);
   };
 
-  const saveConfig = () => {
-    setColumns(editingColumns);
-    saveSydneySalesConfig(editingColumns);
-    setIsConfigModalOpen(false);
+  const saveConfig = async () => {
+    if (isSaving) return;
+    setIsSaving(true);
+    try {
+      setColumns(editingColumns);
+      await saveSydneySalesConfig(editingColumns);
+      setIsConfigModalOpen(false);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const addColumn = () => {
@@ -285,15 +335,17 @@ export default function SydneySalesSummary() {
             <>
               <button 
                 onClick={handleCancel}
-                className="px-4 py-2 text-sm font-medium text-zinc-700 bg-white border border-zinc-300 rounded hover:bg-zinc-50 transition-colors"
+                disabled={isSaving}
+                className="px-4 py-2 text-sm font-medium text-zinc-700 bg-white border border-zinc-300 rounded hover:bg-zinc-50 transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button 
                 onClick={handleSave}
-                className="px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 transition-colors"
+                disabled={isSaving}
+                className="px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 transition-colors disabled:opacity-50"
               >
-                Save Changes
+                {isSaving ? 'Saving...' : 'Save Changes'}
               </button>
             </>
           ) : (
