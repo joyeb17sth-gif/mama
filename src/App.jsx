@@ -684,6 +684,9 @@ function App() {
     } catch (e) {
       console.error('Sign out error:', e);
     }
+    try {
+      await clearSyncTimestamps();
+    } catch (e) {}
     setAuthenticatedState(false);
     setActiveTab('dashboard');
   };
@@ -970,7 +973,7 @@ function App() {
 
         {/* Monthly Revenue Tab (Main Admin Only) */}
         {activeTab === 'monthly-revenue' && hasPermission('monthly-revenue') && (
-          <MonthlyRevenue />
+          <MonthlyRevenue syncVersion={syncVersion} />
         )}
 
         {/* Branch Performance Tab (Main Admin Only) */}

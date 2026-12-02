@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { getStaffProductivityReports, saveStaffProductivityReports } from '../utils/storage';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { getStaffProductivityReports, getStaffProductivityReportsAsync, saveStaffProductivityReports } from '../utils/storage';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const STORAGE_KEY = 'staff_productivity_report';
@@ -595,10 +595,15 @@ const CompanySummaryCard = ({ staffList, year }) => {
 
 // ── Main Page ──────────────────────────────────────────────────────────────────
 
-const StaffProductivityReport = () => {
+const StaffProductivityReport = ({ syncVersion = 0 }) => {
   const [activeTab, setActiveTab] = useState('staff');
   const [year, setYear] = useState(CURRENT_YEAR);
   const [editing, setEditing] = useState(false);
+  const editingRef = useRef(false);
+  useEffect(() => {
+    editingRef.current = editing;
+  }, [editing]);
+
   const [staffList, setStaffList] = useState(() => {
     // 1. Check cloud cache first
     const cloudData = getStaffProductivityReports();
@@ -621,20 +626,50 @@ const StaffProductivityReport = () => {
     return [];
   });
 
-  // Sync to cloud when data changes
+  // Fetch latest cloud data on mount when not editing
   useEffect(() => {
-    if (staffList.length > 0 || getStaffProductivityReports()?.length > 0) {
-      saveStaffProductivityReports(staffList);
-    }
-  }, [staffList]);
+    let isMounted = true;
+    const loadLatest = async () => {
+      try {
+        const cloudData = await getStaffProductivityReportsAsync();
+        if (isMounted && !editingRef.current && Array.isArray(cloudData) && cloudData.length > 0) {
+          setStaffList(cloudData);
+        }
+      } catch (e) {
+        if (import.meta.env.DEV) console.error('Failed to sync staff productivity reports:', e);
+      }
+    };
+    loadLatest();
+    return () => { isMounted = false; };
+  }, []);
 
-  const addStaff = () => setStaffList(prev => [...prev, defaultStaff()]);
-  const updateStaff = useCallback((id, updated) => setStaffList(prev => prev.map(s => s.id === id ? updated : s)), []);
+  // Reload from cache when background sync or force sync updates data
+  useEffect(() => {
+    if (syncVersion === 0 || editing) return;
+    const synced = getStaffProductivityReports();
+    if (Array.isArray(synced) && synced.length > 0) {
+      setStaffList(synced);
+    }
+  }, [syncVersion, editing]);
+
+  // Explicit persist helper so cloud is only written on actual user edits
+  const persistStaffList = useCallback((updater) => {
+    setStaffList(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (Array.isArray(next)) {
+        saveStaffProductivityReports(next);
+      }
+      return next;
+    });
+  }, []);
+
+  const addStaff = () => persistStaffList(prev => [...prev, defaultStaff()]);
+  const updateStaff = useCallback((id, updated) => persistStaffList(prev => prev.map(s => s.id === id ? updated : s)), [persistStaffList]);
   const deleteStaff = useCallback((id) => {
     if (window.confirm('Remove this staff member and all their data?')) {
-      setStaffList(prev => prev.filter(s => s.id !== id));
+      persistStaffList(prev => prev.filter(s => s.id !== id));
     }
-  }, []);
+  }, [persistStaffList]);
 
   const generateSampleData = () => {
     if (staffList.length > 0) {
@@ -673,7 +708,7 @@ const StaffProductivityReport = () => {
       studentClosed: ['1', '2', '1', '2', '2', '3', '2', '2', '3', '2', '3', '4']
     };
     
-    setStaffList([sample1, sample2]);
+    persistStaffList([sample1, sample2]);
   };
 
   return (

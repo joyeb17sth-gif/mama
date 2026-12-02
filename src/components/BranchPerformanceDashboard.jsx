@@ -129,6 +129,7 @@ export default function BranchPerformanceDashboard({ syncVersion = 0 }) {
   const isEditingRef = useRef(false);
   const isConfigModalOpenRef = useRef(false);
   const importFileInputRef = useRef(null);
+  const editBaselineRef = useRef(null);
 
   useEffect(() => {
     isEditingRef.current = isEditing;
@@ -293,24 +294,79 @@ export default function BranchPerformanceDashboard({ syncVersion = 0 }) {
     URL.revokeObjectURL(url);
   };
 
+  const handleStartEditing = async () => {
+    let startingData = data;
+    try {
+      const [freshConfig, freshData] = await Promise.all([
+        getBranchPerformanceConfigAsync(true),
+        getBranchPerformanceAsync(true)
+      ]);
+      if (Array.isArray(freshConfig) && freshConfig.length > 0) {
+        setConfig(freshConfig);
+      }
+      if (Array.isArray(freshData) && freshData.length > 0) {
+        startingData = freshData;
+        setData(freshData);
+      }
+    } catch (e) {
+      if (import.meta.env.DEV) console.error("Error refreshing before edit:", e);
+    }
+    editBaselineRef.current = JSON.parse(JSON.stringify(startingData || []));
+    setIsEditing(true);
+  };
+
   const handleSave = async () => {
     if (isSaving) return;
-    // Safety check: Don't allow accidental wipe of cloud data
-    const hasValues = hasBranchPerformanceValues(data);
-    const cachedData = getBranchPerformance();
-    const cachedHasValues = hasBranchPerformanceValues(cachedData);
 
     setIsSaving(true);
     try {
+      let dataToSave = data;
+      try {
+        const latestCloud = await getBranchPerformanceAsync(true);
+        const baseline = editBaselineRef.current;
+        if (Array.isArray(latestCloud) && latestCloud.length > 0 && Array.isArray(baseline)) {
+          const merged = JSON.parse(JSON.stringify(latestCloud));
+          data.forEach((row, rIdx) => {
+            if (!row || typeof row !== 'object') return;
+            if (!merged[rIdx]) merged[rIdx] = { month: row.month };
+            const baseRow = baseline[rIdx] || {};
+            Object.keys(row).forEach((branchId) => {
+              if (branchId === 'month' || branchId === 'totals') return;
+              const editedBranch = row[branchId];
+              if (!editedBranch || typeof editedBranch !== 'object') return;
+              const baseBranch = baseRow[branchId] || {};
+              Object.keys(editedBranch).forEach((metricId) => {
+                const newVal = editedBranch[metricId] ?? 0;
+                const oldVal = baseBranch[metricId] ?? 0;
+                if (newVal !== oldVal) {
+                  if (!merged[rIdx][branchId]) merged[rIdx][branchId] = {};
+                  merged[rIdx][branchId][metricId] = newVal;
+                }
+              });
+            });
+          });
+          dataToSave = merged;
+          setData(merged);
+        }
+      } catch (e) {
+        if (import.meta.env.DEV) console.error("Error merging cloud data on save:", e);
+      }
+
+      // Safety check: Don't allow accidental wipe of cloud data
+      const hasValues = hasBranchPerformanceValues(dataToSave);
+      const cachedData = getBranchPerformance();
+      const cachedHasValues = hasBranchPerformanceValues(cachedData);
+
       if (!hasValues && cachedHasValues) {
         const confirmSave = window.confirm(
           "WARNING: The current table has no performance values entered. To prevent accidental data loss, existing backup data will be preserved. Do you really want to clear the active view?"
         );
         if (!confirmSave) return;
-        await saveBranchPerformance(data, true);
+        await saveBranchPerformance(dataToSave, true);
       } else {
-        await saveBranchPerformance(data);
+        await saveBranchPerformance(dataToSave);
       }
+      editBaselineRef.current = null;
       setIsEditing(false);
     } finally {
       setIsSaving(false);
@@ -318,6 +374,7 @@ export default function BranchPerformanceDashboard({ syncVersion = 0 }) {
   };
 
   const handleCancel = () => {
+    editBaselineRef.current = null;
     const loadedData = getBranchPerformance();
     if (loadedData && loadedData.length > 0) {
       setData(loadedData);
@@ -582,7 +639,7 @@ export default function BranchPerformanceDashboard({ syncVersion = 0 }) {
             </>
           ) : (
             <button 
-              onClick={() => setIsEditing(true)}
+              onClick={handleStartEditing}
               className="px-4 py-2 text-sm font-medium text-white bg-notion-black rounded hover:bg-notion-black/80 transition-colors"
             >
               Edit Data
